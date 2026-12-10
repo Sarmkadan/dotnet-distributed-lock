@@ -55,7 +55,7 @@ public sealed class RedisLockProvider : IDisposable, IAsyncDisposable
             loggerFactory.CreateLogger<LockService>(),
             retryPolicy);
 
-        _logger.LogInformation("RedisLockProvider initialized for {ConnectionString}", _options.ConnectionString);
+        _logger.LogInformation("RedisLockProvider initialized");
     }
 
     /// <summary>

@@ -111,6 +111,23 @@ public class DistributedLockOptionsTests
             "Default max renewals must be non-negative.");
     }
 
+    [Fact]
+    public void ToString_ConnectionStringWithPassword_DoesNotExposePassword()
+    {
+        const string secret = "S3cret-Options-Value";
+        var options = new DistributedLockOptions
+        {
+            BackendType = BackendType.Redis,
+            ConnectionString = $"localhost:6379,password={secret}"
+        };
+
+        var text = options.ToString();
+
+        text.ToLowerInvariant().Should().NotContain("password=");
+        text.Should().NotContain(secret);
+        text.Should().Contain("BackendType = Redis");
+    }
+
     [Theory]
     [InlineData(0.0, true)]
     [InlineData(0.01, true)]

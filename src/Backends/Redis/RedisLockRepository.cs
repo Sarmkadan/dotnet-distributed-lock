@@ -42,7 +42,7 @@ public sealed class RedisLockRepository : ILockRepository, IAsyncDisposable
         _database = _redis.GetDatabase();
         _keyPrefix = Constants.LockConstants.LockKeyPrefix;
 
-        _logger.LogInformation("Redis lock repository initialized with connection string: {ConnectionString}", connectionString);
+        _logger.LogInformation("Redis lock repository initialized");
     }
 
     /// <summary>

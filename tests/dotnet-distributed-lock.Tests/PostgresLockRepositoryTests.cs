@@ -27,6 +27,20 @@ public class PostgresLockRepositoryTests
     }
 
     [Fact]
+    public void Constructor_ConnectionStringWithPassword_DoesNotLogPassword()
+    {
+        const string secret = "S3cret-Pg-Value";
+        var logger = new CapturingLogger<PostgresLockRepository>();
+        var connectionString = $"Host=127.0.0.1;Port=1;Database=locks;Username=test;Password={secret}";
+
+        _ = new PostgresLockRepository(connectionString, logger);
+
+        logger.Messages.Should().NotBeEmpty();
+        logger.Messages.Should().NotContain(m => m.Contains("password=", StringComparison.OrdinalIgnoreCase));
+        logger.Messages.Should().NotContain(m => m.Contains(secret, StringComparison.Ordinal));
+    }
+
+    [Fact]
     public void Constructor_NullLogger_ThrowsArgumentNullException()
     {
         var act = () => new PostgresLockRepository("Host=localhost", null!);

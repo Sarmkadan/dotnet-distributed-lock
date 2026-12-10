@@ -43,7 +43,7 @@ public sealed class PostgresLockRepository : ILockRepository, IAsyncDisposable
             throw new ArgumentException("Connection string cannot be null or empty.", nameof(connectionString));
 
         _connectionString = connectionString;
-        _logger.LogInformation("PostgreSQL lock repository initialized with connection string: {ConnectionString}", connectionString);
+        _logger.LogInformation("PostgreSQL lock repository initialized");
     }
 
     private async Task EnsureInitializedAsync()

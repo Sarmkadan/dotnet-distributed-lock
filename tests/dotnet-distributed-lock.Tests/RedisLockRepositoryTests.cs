@@ -14,6 +14,27 @@ namespace dotnet_distributed_lock.Tests;
 public class RedisLockRepositoryTests
 {
     [Fact]
+    public async Task Constructor_ConnectionStringWithPassword_DoesNotLogPassword()
+    {
+        const string secret = "S3cret-Redis-Value";
+        // Reserve a loopback port and release it so nothing listens there; abortConnect=false lets the constructor return without a server.
+        var listener = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0);
+        listener.Start();
+        var port = ((System.Net.IPEndPoint)listener.LocalEndpoint).Port;
+        listener.Stop();
+
+        var logger = new CapturingLogger<RedisLockRepository>();
+        var connectionString = $"127.0.0.1:{port},password={secret},abortConnect=false,connectTimeout=100";
+
+        await using (var repository = new RedisLockRepository(connectionString, logger))
+        {
+            logger.Messages.Should().NotBeEmpty();
+            logger.Messages.Should().NotContain(m => m.Contains("password=", StringComparison.OrdinalIgnoreCase));
+            logger.Messages.Should().NotContain(m => m.Contains(secret, StringComparison.Ordinal));
+        }
+    }
+
+    [Fact]
     public async Task TestAcquireAsync()
     {
         // Test implementation
