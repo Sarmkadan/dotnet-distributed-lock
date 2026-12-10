@@ -246,37 +246,42 @@ public static class LockEventSubscriberExtensions
 {
     /// <summary>
     /// Registers all lock event subscribers in the dependency injection container.
+    /// Each subscriber is also registered under <see cref="LockEventSubscriber"/> so that
+    /// <see cref="InitializeLockEventSubscribersAsync"/> discovers it.
     /// </summary>
+    /// <param name="services">The service collection to register the subscribers in.</param>
+    /// <returns>The same service collection, for chaining.</returns>
+    /// <exception cref="ArgumentNullException">Thrown when <paramref name="services"/> is null.</exception>
     public static IServiceCollection AddLockEventSubscribers(this IServiceCollection services)
     {
         ArgumentNullException.ThrowIfNull(services);
 
         services.AddSingleton<LoggingLockEventSubscriber>();
+        services.AddSingleton<LockEventSubscriber>(provider => provider.GetRequiredService<LoggingLockEventSubscriber>());
         services.AddSingleton<MetricsTrackingEventSubscriber>();
+        services.AddSingleton<LockEventSubscriber>(provider => provider.GetRequiredService<MetricsTrackingEventSubscriber>());
 
         return services;
     }
 
     /// <summary>
-    /// Initializes all registered event subscribers.
-    /// Should be called during application startup.
+    /// Initializes every registered <see cref="LockEventSubscriber"/> by calling its
+    /// <see cref="LockEventSubscriber.RegisterAsync"/> against the <see cref="ILockEventPublisher"/>.
+    /// Subscribers are initialized in registration order. Should be called during application startup.
     /// </summary>
+    /// <param name="serviceProvider">The provider used to resolve the publisher and subscribers.</param>
+    /// <returns>A task that completes once all subscribers have registered their handlers.</returns>
+    /// <exception cref="ArgumentNullException">Thrown when <paramref name="serviceProvider"/> is null.</exception>
+    /// <exception cref="InvalidOperationException">Thrown when no <see cref="ILockEventPublisher"/> is registered.</exception>
     public static async Task InitializeLockEventSubscribersAsync(this IServiceProvider serviceProvider)
     {
         ArgumentNullException.ThrowIfNull(serviceProvider);
 
         var publisher = serviceProvider.GetRequiredService<ILockEventPublisher>();
 
-        var loggingSubscriber = serviceProvider.GetService<LoggingLockEventSubscriber>();
-        if (loggingSubscriber is not null)
+        foreach (var subscriber in serviceProvider.GetServices<LockEventSubscriber>())
         {
-            await loggingSubscriber.RegisterAsync(publisher);
-        }
-
-        var metricsSubscriber = serviceProvider.GetService<MetricsTrackingEventSubscriber>();
-        if (metricsSubscriber is not null)
-        {
-            await metricsSubscriber.RegisterAsync(publisher);
+            await subscriber.RegisterAsync(publisher);
         }
     }
 }
