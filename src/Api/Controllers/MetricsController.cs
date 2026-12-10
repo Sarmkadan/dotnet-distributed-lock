@@ -9,7 +9,6 @@ namespace SarmKadan.DistributedLock.Api.Controllers;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.Extensions.Logging;
-using SarmKadan.DistributedLock.Configuration;
 using SarmKadan.DistributedLock.Services;
 using SarmKadan.DistributedLock.Utilities.Extensions;
 
@@ -20,8 +19,7 @@ using SarmKadan.DistributedLock.Utilities.Extensions;
 /// <remarks>
 /// This controller is read-only: metrics are written exclusively by
 /// <see cref="SarmKadan.DistributedLock.Events.MetricsTrackingEventSubscriber"/> as lock events occur,
-/// via the shared <see cref="IMetricsStore"/>. The <see cref="ResetMetrics"/> endpoint can be
-/// enabled or disabled via the <see cref="DistributedLockOptions.EnableMetricsResetEndpoint"/> option.
+/// via the shared <see cref="IMetricsStore"/>.
 /// </remarks>
 [ApiController]
 [Route(BaseRoute)]
@@ -34,35 +32,28 @@ public sealed class MetricsController : ControllerBase
     private const string SystemRoute = "system";
     private const string LockRoute = "lock/{lockName}";
     private const string PerformanceRoute = "performance";
-    private const string ResetRoute = "reset";
 
     private const string InvalidLockNameMessage =
         "Lock name must be 1-256 characters: letters, digits, '-', '_', '.', ':'.";
     private const string LockNotFoundMessagePrefix = "No metrics found for lock: ";
     private const string StoreUnavailableMessage = "Metrics are temporarily unavailable";
-    private const string ResetDisabledMessage = "Metrics reset endpoint is disabled";
-    private const string ResetCompletedMessage = "All metrics have been reset";
 
     private readonly IMetricsStore _metricsStore;
     private readonly ILogger<MetricsController> _logger;
-    private readonly DistributedLockOptions _options;
 
     /// <summary>
     /// Initializes a new instance of the <see cref="MetricsController"/> class.
     /// </summary>
     /// <param name="metricsStore">The store metrics are read from.</param>
     /// <param name="logger">The logger used for diagnostic output.</param>
-    /// <param name="options">The distributed lock configuration options.</param>
-    /// <exception cref="ArgumentNullException">Thrown when <paramref name="metricsStore"/>, <paramref name="logger"/>, or <paramref name="options"/> is null.</exception>
-    public MetricsController(IMetricsStore metricsStore, ILogger<MetricsController> logger, DistributedLockOptions options)
+    /// <exception cref="ArgumentNullException">Thrown when <paramref name="metricsStore"/>, or <paramref name="logger"/> is null.</exception>
+    public MetricsController(IMetricsStore metricsStore, ILogger<MetricsController> logger)
     {
         ArgumentNullException.ThrowIfNull(metricsStore);
         ArgumentNullException.ThrowIfNull(logger);
-        ArgumentNullException.ThrowIfNull(options);
 
         _metricsStore = metricsStore;
         _logger = logger;
-        _options = options;
     }
 
     /// <summary>
@@ -206,30 +197,6 @@ public sealed class MetricsController : ControllerBase
         return StatusCode(
             StatusCodes.Status503ServiceUnavailable,
             new { Message = StoreUnavailableMessage });
-    }
-
-    /// <summary>
-    /// Resets all collected metrics.
-    /// Useful for starting fresh observations in testing or debugging scenarios.
-    /// </summary>
-    /// <remarks>
-    /// This endpoint requires no authentication in the current implementation.
-    /// Consider securing it in production environments if metrics reset should be restricted.
-    /// </remarks>
-    [HttpPost(ResetRoute)]
-    [ProducesResponseType(StatusCodes.Status200OK)]
-    [ProducesResponseType(StatusCodes.Status403Forbidden)]
-    public ActionResult ResetMetrics()
-    {
-        if (!_options.EnableMetricsResetEndpoint)
-        {
-            _logger.LogWarning("Metrics reset attempted but endpoint is disabled via configuration");
-            return StatusCode(StatusCodes.Status403Forbidden, new { Message = ResetDisabledMessage });
-        }
-
-        _logger.LogWarning("Metrics reset triggered");
-        _metricsStore.Reset();
-        return Ok(new { Message = ResetCompletedMessage });
     }
 }
 

@@ -242,7 +242,7 @@ public class MetricsControllerTests
     }
 
     private MetricsController CreateController() =>
-        new(_store.Object, NullLogger<MetricsController>.Instance, new DistributedLockOptions());
+        new(_store.Object, NullLogger<MetricsController>.Instance);
 
     private void SetupAllLocks(params (string Name, LockMetricsSnapshot Snapshot)[] locks) =>
         _store.Setup(s => s.GetAllLockMetrics())
