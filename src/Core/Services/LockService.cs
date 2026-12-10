@@ -5,6 +5,7 @@
 // =====================================================================
 
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
 using SarmKadan.DistributedLock.Enums;
 using SarmKadan.DistributedLock.Exceptions;
 using SarmKadan.DistributedLock.Models;
@@ -21,6 +22,7 @@ public sealed class LockService : ILockService
     private readonly ILogger<LockService> _logger;
     private readonly LockMetrics _metrics;
     private readonly ILockRetryPolicy _retryPolicy;
+    private readonly FencingTokenGenerator _fencingTokenGenerator;
 
     /// <summary>
     /// Initializes a new instance of the <see cref="LockService"/> class using the default retry policy.
@@ -41,10 +43,33 @@ public sealed class LockService : ILockService
     /// <param name="retryPolicy">The policy that controls retry count and delay between acquisition attempts.</param>
     /// <exception cref="ArgumentNullException">Thrown if any argument is null.</exception>
     public LockService(ILockRepository repository, ILogger<LockService> logger, ILockRetryPolicy retryPolicy)
+        : this(repository, logger, retryPolicy, null)
+    {
+    }
+
+    /// <summary>
+    /// Initializes a new instance of the <see cref="LockService"/> class with a custom retry policy and fencing token generator.
+    /// </summary>
+    /// <param name="repository">The repository used to persist and query lock state.</param>
+    /// <param name="logger">The logger for lock operations.</param>
+    /// <param name="retryPolicy">The policy that controls retry count and delay between acquisition attempts.</param>
+    /// <param name="fencingTokenGenerator">
+    /// The generator that issues the fencing token stored with each acquired lock. Share one instance across the
+    /// application so sequence numbers keep increasing across services. If null, the service uses its own generator,
+    /// whose sequence numbers are only ordered within this instance.
+    /// </param>
+    /// <exception cref="ArgumentNullException">Thrown if <paramref name="repository"/>, <paramref name="logger"/>, or <paramref name="retryPolicy"/> is null.</exception>
+    public LockService(
+        ILockRepository repository,
+        ILogger<LockService> logger,
+        ILockRetryPolicy retryPolicy,
+        FencingTokenGenerator? fencingTokenGenerator)
     {
         _repository = repository ?? throw new ArgumentNullException(nameof(repository));
         _logger = logger ?? throw new ArgumentNullException(nameof(logger));
         _retryPolicy = retryPolicy ?? throw new ArgumentNullException(nameof(retryPolicy));
+        _fencingTokenGenerator = fencingTokenGenerator
+            ?? new FencingTokenGenerator(NullLogger<FencingTokenGenerator>.Instance);
         _metrics = new LockMetrics();
     }
 
@@ -71,7 +96,12 @@ public sealed class LockService : ILockService
         try
         {
             var lockDuration = duration ?? Constants.LockConstants.DefaultLockTimeout;
-            var @lock = new Lock(lockKey, ownerId, lockDuration);
+            var @lock = new Lock(lockKey, ownerId, lockDuration)
+            {
+                // Assigned before persisting so the stored lock carries the token that RenewLockAsync validates.
+                // A failed attempt still consumes a sequence number, which leaves a gap but keeps ordering intact.
+                FencingToken = _fencingTokenGenerator.Generate(lockKey)
+            };
 
             var stopwatch = System.Diagnostics.Stopwatch.StartNew();
             var acquired = await _repository.AcquireAsync(@lock, cancellationToken);

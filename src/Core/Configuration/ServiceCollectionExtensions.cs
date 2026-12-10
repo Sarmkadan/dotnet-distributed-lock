@@ -126,6 +126,7 @@ public static class ServiceCollectionExtensions
         services.AddRepository(options.BackendType, options.ConnectionString);
         services.AddScoped<ILockService, LockService>();
         services.AddSingleton<FencingTokenService>();
+        services.AddSingleton<FencingTokenGenerator>();
         services.AddSingleton<LockMonitor>();
         services.AddSingleton<Events.ILockEventBus, Events.InMemoryLockEventBus>();
         services.AddSingleton<IDeadlockDetector, DeadlockDetector>();
