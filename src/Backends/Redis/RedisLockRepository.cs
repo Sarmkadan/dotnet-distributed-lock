@@ -107,7 +107,7 @@ public sealed class RedisLockRepository : ILockRepository, IAsyncDisposable
 
     /// <summary>
     /// Retrieves the active lock stored under the specified key.
-    /// Expired locks found during the lookup are deleted from Redis.
+    /// Expired or undeserializable values are reported as absent and left in place; Redis TTL removes them.
     /// </summary>
     /// <param name="key">The logical lock key (without the Redis key prefix).</param>
     /// <param name="cancellationToken">A token to observe while waiting for the operation (currently not used by the Redis client calls).</param>
@@ -125,9 +125,6 @@ public sealed class RedisLockRepository : ILockRepository, IAsyncDisposable
                 var @lock = DeserializeLock(value.ToString());
                 if (@lock is not null && !@lock.IsExpired)
                     return @lock;
-
-                // Delete expired lock
-                await _database.KeyDeleteAsync(redisKey);
             }
 
             return null;

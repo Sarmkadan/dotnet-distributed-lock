@@ -70,6 +70,21 @@ public class RedisLockRepositoryTests
     private const string LockKey = "orders:42";
 
     [Fact]
+    public async Task GetByKeyAsync_WhenStoredLockExpired_ReturnsNullWithoutUnconditionalDelete()
+    {
+        var expired = new Lock(LockKey, "owner-a", TimeSpan.FromMinutes(1))
+        {
+            ExpiresAt = DateTime.UtcNow.AddMinutes(-1)
+        };
+        var redis = new FakeRedis(Serialize(expired));
+
+        var result = await redis.CreateRepository().GetByKeyAsync(LockKey);
+
+        result.Should().BeNull();
+        redis.Database.Verify(d => d.KeyDeleteAsync(It.IsAny<RedisKey>(), It.IsAny<CommandFlags>()), Times.Never);
+    }
+
+    [Fact]
     public async Task ReleaseAsync_WhenValueChangedAfterRead_DoesNotDeleteNewOwnersLock()
     {
         var ownerB = Serialize(new Lock(LockKey, "owner-b", TimeSpan.FromMinutes(1)));
