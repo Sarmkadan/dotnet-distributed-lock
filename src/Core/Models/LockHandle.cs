@@ -17,7 +17,7 @@ namespace SarmKadan.DistributedLock.Models;
 /// a cancellation token that fires when the lock is lost or renewal fails.
 /// </summary>
 /// <remarks>
-/// Implements <see cref="IAsyncDisposable"/> to ensure proper cleanup of renewal timers.
+/// Implements <see cref="IAsyncDisposable"/> to stop the background renewal loop and release the lock.
 /// </remarks>
 public sealed class LockHandle : IAsyncDisposable
 {
@@ -28,7 +28,7 @@ public sealed class LockHandle : IAsyncDisposable
     private readonly string _ownerId;
     private readonly TimeSpan _renewalInterval;
     private readonly TimeSpan _lockDuration;
-    private readonly System.Threading.Timer? _renewalTimer;
+    private readonly Task _renewalLoop;
     private int _disposed;
 
     /// <summary>
@@ -85,14 +85,7 @@ public sealed class LockHandle : IAsyncDisposable
         _renewalInterval = renewalInterval;
         _lockDuration = lockDuration;
 
-        // Start auto-renewal timer (fire first renewal after 2/3 of interval to be safe)
-        var initialDelay = renewalInterval.Multiply(0.66);
-        _renewalTimer = new System.Threading.Timer(
-            ExecuteRenewal,
-            null,
-            initialDelay,
-            renewalInterval
-        );
+        _renewalLoop = RunRenewalLoopAsync();
     }
 
     /// <summary>
@@ -171,40 +164,56 @@ public sealed class LockHandle : IAsyncDisposable
         }
     }
 
-    private async void ExecuteRenewal(object? state)
+    private async Task RunRenewalLoopAsync()
     {
-        if (_disposed == 1 || _disposalCts.IsCancellationRequested)
-            return;
+        var disposalToken = _disposalCts.Token;
+        try
+        {
+            // First renewal after 2/3 of the interval to be safe, then one renewal per interval.
+            // Renewals run sequentially, so a slow RenewAsync delays the next one instead of overlapping it.
+            await Task.Delay(_renewalInterval.Multiply(0.66), disposalToken);
+            if (!await RenewInBackgroundAsync())
+                return;
+
+            using var timer = new PeriodicTimer(_renewalInterval);
+            while (await timer.WaitForNextTickAsync(disposalToken))
+            {
+                if (!await RenewInBackgroundAsync())
+                    return;
+            }
+        }
+        catch (OperationCanceledException) when (disposalToken.IsCancellationRequested)
+        {
+            // Handle was disposed; the loop ends.
+        }
+    }
+
+    /// <summary>
+    /// Performs one automatic renewal and updates <see cref="Lock"/> on success.
+    /// </summary>
+    /// <returns>True if the lock was renewed; false if renewal failed and
+    /// <see cref="RenewalFailedToken"/> was cancelled.</returns>
+    private async Task<bool> RenewInBackgroundAsync()
+    {
+        if (_disposalCts.IsCancellationRequested)
+            return false;
 
         try
         {
             var renewed = await _lockService.RenewAsync(_lockKey, _ownerId, _lockDuration);
-            if (!renewed)
+            if (renewed)
             {
-                // Renewal failed - trigger cancellation
-                _renewalFailedCts.Cancel();
+                Lock.Renew(_lockDuration);
+                return true;
             }
-        }
-        catch (LockExpiredException)
-        {
-            // Lock has already expired - trigger cancellation
-            _renewalFailedCts.Cancel();
-        }
-        catch (LockNotOwnedException)
-        {
-            // We no longer own the lock - trigger cancellation
-            _renewalFailedCts.Cancel();
-        }
-        catch (InvalidFencingTokenException)
-        {
-            // Fencing token is invalid - we lost the lock
-            _renewalFailedCts.Cancel();
         }
         catch (Exception)
         {
-            // Any other error means renewal failed
-            _renewalFailedCts.Cancel();
+            // Expired, not owned, invalid fencing token or any other error: the lock can no longer be trusted.
         }
+
+        _renewalFailedCts.Cancel();
+        return false;
     }
 
     /// <summary>
@@ -222,11 +231,9 @@ public sealed class LockHandle : IAsyncDisposable
         if (Interlocked.Exchange(ref _disposed, 1) == 1)
             return;
 
-        // Signal disposal
+        // Signal disposal and wait for any in-flight renewal to finish before touching the token sources
         _disposalCts.Cancel();
-
-        // Stop the renewal timer
-        _renewalTimer?.Dispose();
+        await _renewalLoop;
 
         // Attempt to release the lock if it's still held
         try
