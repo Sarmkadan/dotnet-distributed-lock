@@ -5,6 +5,9 @@ using System.Collections.Generic;
 using StackExchange.Redis;
 using Newtonsoft.Json;
 using System;
+using FluentAssertions;
+using Microsoft.Extensions.Logging.Abstractions;
+using SarmKadan.DistributedLock.Backends.Redis;
 
 namespace dotnet_distributed_lock.Tests;
 
@@ -62,5 +65,162 @@ public class RedisLockRepositoryTests
     public async Task TestGetByOwnerAsync()
     {
         // Test implementation
+    }
+
+    private const string LockKey = "orders:42";
+
+    [Fact]
+    public async Task ReleaseAsync_WhenValueChangedAfterRead_DoesNotDeleteNewOwnersLock()
+    {
+        var ownerB = Serialize(new Lock(LockKey, "owner-b", TimeSpan.FromMinutes(1)));
+        var redis = new FakeRedis(Serialize(new Lock(LockKey, "owner-a", TimeSpan.FromMinutes(1))))
+        {
+            // Owner A's lock expires after it was read; owner B acquires the key before the delete is issued.
+            OnRead = fake => fake.Value = ownerB
+        };
+
+        var released = await redis.CreateRepository().ReleaseAsync(LockKey, "owner-a");
+
+        released.Should().BeFalse();
+        redis.Value.Should().Be(ownerB);
+        redis.Database.Verify(d => d.KeyDeleteAsync(It.IsAny<RedisKey>(), It.IsAny<CommandFlags>()), Times.Never);
+    }
+
+    [Fact]
+    public async Task ReleaseAsync_WhenValueUnchangedSinceRead_DeletesLock()
+    {
+        var redis = new FakeRedis(Serialize(new Lock(LockKey, "owner-a", TimeSpan.FromMinutes(1))));
+
+        var released = await redis.CreateRepository().ReleaseAsync(LockKey, "owner-a");
+
+        released.Should().BeTrue();
+        redis.Value.Should().BeNull();
+    }
+
+    [Fact]
+    public async Task ReleaseAsync_WhenOwnedByAnotherOwner_ReturnsFalseWithoutWriting()
+    {
+        var redis = new FakeRedis(Serialize(new Lock(LockKey, "owner-b", TimeSpan.FromMinutes(1))));
+
+        var released = await redis.CreateRepository().ReleaseAsync(LockKey, "owner-a");
+
+        released.Should().BeFalse();
+        redis.Value.Should().NotBeNull();
+        redis.Database.Verify(d => d.CreateTransaction(It.IsAny<object>()), Times.Never);
+    }
+
+    [Fact]
+    public async Task RenewAsync_WhenValueChangedAfterRead_DoesNotOverwriteNewOwnersLock()
+    {
+        var ownerB = Serialize(new Lock(LockKey, "owner-b", TimeSpan.FromMinutes(1)));
+        var redis = new FakeRedis(Serialize(new Lock(LockKey, "owner-a", TimeSpan.FromMinutes(1))))
+        {
+            OnRead = fake => fake.Value = ownerB
+        };
+
+        var renewed = await redis.CreateRepository().RenewAsync(LockKey, "owner-a", TimeSpan.FromMinutes(5));
+
+        renewed.Should().BeFalse();
+        redis.Value.Should().Be(ownerB);
+    }
+
+    [Fact]
+    public async Task RenewAsync_WhenValueUnchangedSinceRead_WritesRenewedLock()
+    {
+        var original = new Lock(LockKey, "owner-a", TimeSpan.FromMinutes(1));
+        var redis = new FakeRedis(Serialize(original));
+
+        var renewed = await redis.CreateRepository().RenewAsync(LockKey, "owner-a", TimeSpan.FromMinutes(5));
+
+        renewed.Should().BeTrue();
+        var stored = System.Text.Json.JsonSerializer.Deserialize<Lock>(redis.Value!);
+        stored!.OwnerId.Should().Be("owner-a");
+        stored.ExpiresAt.Should().BeAfter(original.ExpiresAt);
+    }
+
+    private static string Serialize(Lock @lock) => System.Text.Json.JsonSerializer.Serialize(@lock);
+
+    /// <summary>
+    /// In-memory stand-in for the parts of Redis used by the repository. A transaction's queued writes only
+    /// apply if its condition holds at EXEC time against the value currently stored, mirroring WATCH/MULTI/EXEC
+    /// semantics. Mocks alone cannot express "the value changed between the read and the write".
+    /// </summary>
+    private sealed class FakeRedis
+    {
+        private readonly List<Action> _queuedWrites = new();
+        private string? _lastRead;
+
+        public FakeRedis(string? initialValue)
+        {
+            Value = initialValue;
+            Multiplexer = new Mock<IConnectionMultiplexer>();
+            Database = new Mock<IDatabase>();
+            Transaction = new Mock<ITransaction>();
+
+            Multiplexer.Setup(m => m.GetDatabase(It.IsAny<int>(), It.IsAny<object>())).Returns(Database.Object);
+            Database.Setup(d => d.CreateTransaction(It.IsAny<object>())).Returns(Transaction.Object);
+
+            Database
+                .Setup(d => d.StringGetAsync(It.IsAny<RedisKey>(), It.IsAny<CommandFlags>()))
+                .ReturnsAsync(() =>
+                {
+                    _lastRead = Value;
+                    var read = (RedisValue)Value;
+                    OnRead?.Invoke(this);
+                    return read;
+                });
+
+            // Direct (non-transactional) writes apply immediately, so code that bypasses the condition is detected.
+            Database
+                .Setup(d => d.StringSetAsync(It.IsAny<RedisKey>(), It.IsAny<RedisValue>(), It.IsAny<TimeSpan?>(), It.IsAny<bool>(), It.IsAny<When>(), It.IsAny<CommandFlags>()))
+                .Callback<RedisKey, RedisValue, TimeSpan?, bool, When, CommandFlags>((_, value, _, _, _, _) => Value = value)
+                .ReturnsAsync(true);
+
+            Database
+                .Setup(d => d.KeyDeleteAsync(It.IsAny<RedisKey>(), It.IsAny<CommandFlags>()))
+                .Callback<RedisKey, CommandFlags>((_, _) => Value = null)
+                .ReturnsAsync(true);
+
+            Transaction
+                .Setup(t => t.KeyDeleteAsync(It.IsAny<RedisKey>(), It.IsAny<CommandFlags>()))
+                .Callback<RedisKey, CommandFlags>((_, _) => _queuedWrites.Add(() => Value = null))
+                .ReturnsAsync(true);
+
+            Transaction
+                .Setup(t => t.StringSetAsync(It.IsAny<RedisKey>(), It.IsAny<RedisValue>(), It.IsAny<TimeSpan?>(), It.IsAny<bool>(), It.IsAny<When>(), It.IsAny<CommandFlags>()))
+                .Callback<RedisKey, RedisValue, TimeSpan?, bool, When, CommandFlags>((_, value, _, _, _, _) => _queuedWrites.Add(() => Value = value))
+                .ReturnsAsync(true);
+
+            // EXEC: the condition (StringEqual on the value that was read) is checked against the current value.
+            Transaction
+                .Setup(t => t.ExecuteAsync(It.IsAny<CommandFlags>()))
+                .ReturnsAsync(() =>
+                {
+                    if (Value != _lastRead)
+                    {
+                        _queuedWrites.Clear();
+                        return false;
+                    }
+
+                    foreach (var write in _queuedWrites)
+                        write();
+                    _queuedWrites.Clear();
+                    return true;
+                });
+        }
+
+        public string? Value { get; set; }
+
+        /// <summary>Runs after a read has returned, to simulate another client writing in between.</summary>
+        public Action<FakeRedis>? OnRead { get; init; }
+
+        public Mock<IConnectionMultiplexer> Multiplexer { get; }
+
+        public Mock<IDatabase> Database { get; }
+
+        public Mock<ITransaction> Transaction { get; }
+
+        public RedisLockRepository CreateRepository() =>
+            new(Multiplexer.Object, NullLogger<RedisLockRepository>.Instance);
     }
 }

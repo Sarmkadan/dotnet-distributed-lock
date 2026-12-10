@@ -46,6 +46,17 @@ public sealed class RedisLockRepository : ILockRepository, IAsyncDisposable
     }
 
     /// <summary>
+    /// Initializes a repository over an existing multiplexer. Used by unit tests to supply a mocked <see cref="IConnectionMultiplexer"/>.
+    /// </summary>
+    internal RedisLockRepository(IConnectionMultiplexer redis, ILogger<RedisLockRepository> logger)
+    {
+        _redis = redis;
+        _logger = logger;
+        _database = _redis.GetDatabase();
+        _keyPrefix = Constants.LockConstants.LockKeyPrefix;
+    }
+
+    /// <summary>
     /// Attempts to acquire the specified lock in Redis using an atomic SET NX operation.
     /// </summary>
     /// <param name="lock">The lock to acquire. Its <see cref="Lock.Status"/> is set to Acquired on success.</param>
@@ -180,18 +191,33 @@ public sealed class RedisLockRepository : ILockRepository, IAsyncDisposable
     /// <param name="ownerId">The identifier of the lock owner requesting the renewal.</param>
     /// <param name="newDuration">The new lock duration, measured from the current time.</param>
     /// <param name="cancellationToken">A token to observe while waiting for the operation (currently not used by the Redis client calls).</param>
-    /// <returns><c>true</c> if the lock was renewed; <c>false</c> if no active lock is owned by <paramref name="ownerId"/>.</returns>
+    /// <returns>
+    /// <c>true</c> if the lock was renewed; <c>false</c> if no active lock is owned by <paramref name="ownerId"/>,
+    /// or if the stored value changed between the read and the write (the write is then skipped).
+    /// </returns>
     /// <exception cref="Exception">Rethrown when the Redis operation fails.</exception>
     public async Task<bool> RenewAsync(string key, string ownerId, TimeSpan newDuration, CancellationToken cancellationToken = default)
     {
         try
         {
-            var @lock = await GetByKeyAndOwnerAsync(key, ownerId, cancellationToken);
-            if (@lock is null)
+            var redisKey = GetRedisKey(key);
+            var storedValue = await _database.StringGetAsync(redisKey);
+            if (storedValue.IsNull)
+                return false;
+
+            var @lock = DeserializeLock(storedValue.ToString());
+            if (@lock is null || @lock.IsExpired || @lock.OwnerId != ownerId)
                 return false;
 
             @lock.Renew(newDuration);
-            return await UpdateAsync(@lock, cancellationToken);
+            var expiry = @lock.ExpiresAt - DateTime.UtcNow;
+
+            // Compare-and-set: the overwrite is committed only if the value is still the one we read.
+            // Otherwise another owner may have taken the lock after it expired, and must not be overwritten.
+            var transaction = _database.CreateTransaction();
+            transaction.AddCondition(Condition.StringEqual(redisKey, storedValue));
+            _ = transaction.StringSetAsync(redisKey, SerializeLock(@lock), expiry);
+            return await transaction.ExecuteAsync();
         }
         catch (Exception ex)
         {
@@ -206,19 +232,31 @@ public sealed class RedisLockRepository : ILockRepository, IAsyncDisposable
     /// <param name="key">The logical lock key (without the Redis key prefix).</param>
     /// <param name="ownerId">The identifier of the lock owner requesting the release.</param>
     /// <param name="cancellationToken">A token to observe while waiting for the operation (currently not used by the Redis client calls).</param>
-    /// <returns><c>true</c> if the lock was deleted; <c>false</c> if no lock exists or it is owned by a different owner.</returns>
+    /// <returns>
+    /// <c>true</c> if the lock was deleted; <c>false</c> if no lock exists, it is owned by a different owner,
+    /// or the stored value changed between the read and the delete (nothing is deleted then).
+    /// </returns>
     /// <exception cref="Exception">Rethrown when the Redis operation fails.</exception>
     public async Task<bool> ReleaseAsync(string key, string ownerId, CancellationToken cancellationToken = default)
     {
         try
         {
-            var @lock = await GetByKeyAsync(key, cancellationToken);
-            if (@lock is null || @lock.OwnerId != ownerId)
+            var redisKey = GetRedisKey(key);
+            var storedValue = await _database.StringGetAsync(redisKey);
+            if (storedValue.IsNull)
                 return false;
 
-            var redisKey = GetRedisKey(key);
-            var deleted = await _database.KeyDeleteAsync(redisKey);
-            _logger.LogDebug("Lock released in Redis: {LockKey}", key);
+            var @lock = DeserializeLock(storedValue.ToString());
+            if (@lock is null || @lock.IsExpired || @lock.OwnerId != ownerId)
+                return false;
+
+            // Compare-and-delete: the delete is committed only if the value is still the one we read,
+            // so a lock re-acquired by another owner after expiry is never removed.
+            var transaction = _database.CreateTransaction();
+            transaction.AddCondition(Condition.StringEqual(redisKey, storedValue));
+            _ = transaction.KeyDeleteAsync(redisKey);
+            var deleted = await transaction.ExecuteAsync();
+            _logger.LogDebug("Lock release attempted in Redis: {LockKey}, deleted: {Deleted}", key, deleted);
             return deleted;
         }
         catch (Exception ex)
