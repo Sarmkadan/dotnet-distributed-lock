@@ -138,6 +138,66 @@ public class RedisLockRepositoryTests
         stored.ExpiresAt.Should().BeAfter(original.ExpiresAt);
     }
 
+    [Fact]
+    public async Task AcquireAsync_WhenAcquired_IssuesSingleSetNxStoringAcquiredStatus()
+    {
+        string? stored = null;
+        var database = new Mock<IDatabase>();
+        database
+            .Setup(d => d.StringSetAsync(It.IsAny<RedisKey>(), It.IsAny<RedisValue>(), It.IsAny<TimeSpan?>(), It.IsAny<When>()))
+            .Callback<RedisKey, RedisValue, TimeSpan?, When>((_, value, _, _) => stored = value)
+            .ReturnsAsync(true);
+        var @lock = new Lock(LockKey, "owner-a", TimeSpan.FromMinutes(1));
+
+        var acquired = await CreateRepositoryOver(database).AcquireAsync(@lock);
+
+        acquired.Should().BeTrue();
+        database.Verify(d => d.StringSetAsync(It.IsAny<RedisKey>(), It.IsAny<RedisValue>(), It.IsAny<TimeSpan?>(), It.IsAny<When>()), Times.Once);
+        database.Verify(d => d.StringSetAsync(It.IsAny<RedisKey>(), It.IsAny<RedisValue>(), It.IsAny<TimeSpan?>(), When.NotExists), Times.Once);
+        System.Text.Json.JsonSerializer.Deserialize<Lock>(stored!)!.Status.Should().Be(SarmKadan.DistributedLock.Enums.LockStatus.Acquired);
+        @lock.Status.Should().Be(SarmKadan.DistributedLock.Enums.LockStatus.Acquired);
+    }
+
+    [Fact]
+    public async Task AcquireAsync_WhenNotAcquired_RestoresPreviousStatus()
+    {
+        var database = new Mock<IDatabase>();
+        database
+            .Setup(d => d.StringSetAsync(It.IsAny<RedisKey>(), It.IsAny<RedisValue>(), It.IsAny<TimeSpan?>(), It.IsAny<When>()))
+            .ReturnsAsync(false);
+        var @lock = new Lock(LockKey, "owner-a", TimeSpan.FromMinutes(1))
+        {
+            Status = SarmKadan.DistributedLock.Enums.LockStatus.Acquiring
+        };
+
+        var acquired = await CreateRepositoryOver(database).AcquireAsync(@lock);
+
+        acquired.Should().BeFalse();
+        @lock.Status.Should().Be(SarmKadan.DistributedLock.Enums.LockStatus.Acquiring);
+    }
+
+    [Fact]
+    public async Task AcquireAsync_WhenExpiryNotInFuture_ThrowsWithoutWritingToRedis()
+    {
+        var database = new Mock<IDatabase>();
+        var @lock = new Lock(LockKey, "owner-a", TimeSpan.FromMinutes(1))
+        {
+            ExpiresAt = DateTime.UtcNow.AddSeconds(-1)
+        };
+
+        var act = () => CreateRepositoryOver(database).AcquireAsync(@lock);
+
+        await act.Should().ThrowAsync<ArgumentOutOfRangeException>();
+        database.Verify(d => d.StringSetAsync(It.IsAny<RedisKey>(), It.IsAny<RedisValue>(), It.IsAny<TimeSpan?>(), It.IsAny<When>()), Times.Never);
+    }
+
+    private static RedisLockRepository CreateRepositoryOver(Mock<IDatabase> database)
+    {
+        var multiplexer = new Mock<IConnectionMultiplexer>();
+        multiplexer.Setup(m => m.GetDatabase(It.IsAny<int>(), It.IsAny<object>())).Returns(database.Object);
+        return new RedisLockRepository(multiplexer.Object, NullLogger<RedisLockRepository>.Instance);
+    }
+
     private static string Serialize(Lock @lock) => System.Text.Json.JsonSerializer.Serialize(@lock);
 
     /// <summary>

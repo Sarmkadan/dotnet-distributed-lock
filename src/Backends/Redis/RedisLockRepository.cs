@@ -59,35 +59,42 @@ public sealed class RedisLockRepository : ILockRepository, IAsyncDisposable
     /// <summary>
     /// Attempts to acquire the specified lock in Redis using an atomic SET NX operation.
     /// </summary>
-    /// <param name="lock">The lock to acquire. Its <see cref="Lock.Status"/> is set to Acquired on success.</param>
+    /// <param name="lock">The lock to acquire. Its <see cref="Lock.Status"/> is set to Acquired on success and restored to its previous value on failure.</param>
     /// <param name="cancellationToken">A token to observe while waiting for the operation (currently not used by the Redis client calls).</param>
     /// <returns>
     /// <c>true</c> if the lock was stored in Redis; <c>false</c> if a lock with the same key already exists.
     /// </returns>
+    /// <exception cref="ArgumentOutOfRangeException"><see cref="Lock.ExpiresAt"/> is not later than the current UTC time. Nothing is written to Redis.</exception>
     /// <exception cref="Exception">Rethrown when the Redis operation fails.</exception>
     public async Task<bool> AcquireAsync(Lock @lock, CancellationToken cancellationToken = default)
     {
+        // Validated before the try block: an invalid argument is not a Redis failure and should not be logged as one.
+        var expiry = @lock.ExpiresAt - DateTime.UtcNow;
+        if (expiry <= TimeSpan.Zero)
+            throw new ArgumentOutOfRangeException(nameof(@lock), "Lock expiry must be in the future to acquire it.");
+
         try
         {
             var key = GetRedisKey(@lock.Key);
-            var expiry = @lock.ExpiresAt - DateTime.UtcNow;
 
-            // Serialize with pending status first - only update to Acquired after SET NX succeeds
-            var value = SerializeLock(@lock);
-            var success = await _database.StringSetAsync(key, value, expiry, When.NotExists);
+            // Store the final status in the single SET NX so no second write can overwrite another owner's entry.
+            var previousStatus = @lock.Status;
+            @lock.Status = Enums.LockStatus.Acquired;
+            var success = false;
+            try
+            {
+                success = await _database.StringSetAsync(key, SerializeLock(@lock), expiry, When.NotExists);
+            }
+            finally
+            {
+                if (!success)
+                    @lock.Status = previousStatus;
+            }
 
             if (success)
-            {
-                @lock.Status = Enums.LockStatus.Acquired;
-                // Re-serialize with correct status and update the Redis entry
-                var updatedValue = SerializeLock(@lock);
-                await _database.StringSetAsync(key, updatedValue, expiry, When.Exists);
                 _logger.LogDebug("Lock acquired in Redis: {LockKey}", @lock.Key);
-            }
             else
-            {
                 _logger.LogDebug("Failed to acquire lock in Redis (already exists): {LockKey}", @lock.Key);
-            }
 
             return success;
         }
