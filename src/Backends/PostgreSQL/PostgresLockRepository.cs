@@ -100,13 +100,14 @@ public sealed class PostgresLockRepository : ILockRepository, IAsyncDisposable
 
     /// <summary>
     /// Attempts to acquire a lock by inserting a row into the <c>distributed_locks</c> table.
+    /// An existing row with the same key is overwritten only if it has expired (<c>expires_at</c> at or before the UTC time of the attempt).
     /// A PostgreSQL session-level advisory lock is taken for the duration of the attempt and is released
     /// immediately if the row insert does not succeed.
     /// </summary>
-    /// <param name="lock">The lock to acquire. Its <see cref="Lock.Status"/> is set to <see cref="Enums.LockStatus.Acquired"/> on return.</param>
+    /// <param name="lock">The lock to acquire. Its <see cref="Lock.Status"/> is set to <see cref="Enums.LockStatus.Acquired"/> only when the method returns <see langword="true"/>.</param>
     /// <param name="cancellationToken">The cancellation token.</param>
     /// <returns>
-    /// <see langword="true"/> if the row was inserted; <see langword="false"/> if a lock with the same key already exists.
+    /// <see langword="true"/> if the row was inserted or replaced an expired row; <see langword="false"/> if an unexpired lock with the same key already exists.
     /// </returns>
     /// <exception cref="NpgsqlException">A database error occurred.</exception>
     public async Task<bool> AcquireAsync(Lock @lock, CancellationToken cancellationToken = default)
@@ -137,7 +138,17 @@ public sealed class PostgresLockRepository : ILockRepository, IAsyncDisposable
                             INSERT INTO distributed_locks
                             (lock_key, owner_id, status, acquired_at, expires_at, renewal_count, duration_seconds, lock_data)
                             VALUES (@key, @owner, @status, @acquired, @expires, 0, @duration, @data::jsonb)
-                            ON CONFLICT DO NOTHING
+                            ON CONFLICT (lock_key) DO UPDATE SET
+                                owner_id = EXCLUDED.owner_id,
+                                status = EXCLUDED.status,
+                                acquired_at = EXCLUDED.acquired_at,
+                                expires_at = EXCLUDED.expires_at,
+                                renewed_at = NULL,
+                                renewal_count = 0,
+                                duration_seconds = EXCLUDED.duration_seconds,
+                                metadata = NULL,
+                                lock_data = EXCLUDED.lock_data
+                            WHERE distributed_locks.expires_at <= @now
                         ";
 
                         command.Parameters.AddWithValue("@key", @lock.Key);
@@ -147,6 +158,7 @@ public sealed class PostgresLockRepository : ILockRepository, IAsyncDisposable
                         command.Parameters.AddWithValue("@expires", @lock.ExpiresAt);
                         command.Parameters.AddWithValue("@duration", (int)@lock.Duration.TotalSeconds);
                         command.Parameters.AddWithValue("@data", JsonSerializer.Serialize(@lock));
+                        command.Parameters.AddWithValue("@now", DateTime.UtcNow);
 
                         var result = await command.ExecuteNonQueryAsync(cancellationToken);
                         acquiredTableLock = result > 0;
@@ -166,7 +178,9 @@ public sealed class PostgresLockRepository : ILockRepository, IAsyncDisposable
                     }
                 }
 
-                @lock.Status = Enums.LockStatus.Acquired;
+                if (acquiredTableLock)
+                    @lock.Status = Enums.LockStatus.Acquired;
+
                 return acquiredTableLock;
             }
         }

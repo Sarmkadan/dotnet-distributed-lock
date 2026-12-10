@@ -98,12 +98,12 @@ public sealed class SqliteLockRepository : ILockRepository, IAsyncDisposable
     }
 
     /// <summary>
-    /// Acquires a new lock by inserting it into the database.
-    /// An insert is ignored if a row with the same key already exists.
+    /// Acquires a lock by inserting it into the database.
+    /// An existing row with the same key is overwritten only if it has expired (<c>expires_at</c> at or before the current UTC time).
     /// </summary>
-    /// <param name="lock">The lock to acquire.</param>
+    /// <param name="lock">The lock to acquire. Its status is set to <see cref="Enums.LockStatus.Acquired"/> only when the method returns <see langword="true"/>.</param>
     /// <param name="cancellationToken">The cancellation token.</param>
-    /// <returns>True if a new row was inserted; otherwise, false.</returns>
+    /// <returns>True if a row was inserted or an expired row was replaced; otherwise, false (an unexpired lock with the same key exists).</returns>
     /// <exception cref="ArgumentNullException"><paramref name="lock"/> is <see langword="null"/>.</exception>
     /// <exception cref="Microsoft.Data.Sqlite.SqliteException">A database error occurred.</exception>
     public async Task<bool> AcquireAsync(Lock @lock, CancellationToken cancellationToken = default)
@@ -118,9 +118,20 @@ public sealed class SqliteLockRepository : ILockRepository, IAsyncDisposable
                 using (var command = connection.CreateCommand())
                 {
                     command.CommandText = $@"
-                        INSERT OR IGNORE INTO {TableName}
+                        INSERT INTO {TableName}
                         (lock_key, owner_id, status, acquired_at, expires_at, renewal_count, duration_seconds, lock_data)
                         VALUES (@key, @owner, @status, @acquired, @expires, {InitialRenewalCount}, @duration, @data)
+                        ON CONFLICT (lock_key) DO UPDATE SET
+                            owner_id = excluded.owner_id,
+                            status = excluded.status,
+                            acquired_at = excluded.acquired_at,
+                            expires_at = excluded.expires_at,
+                            renewed_at = NULL,
+                            renewal_count = excluded.renewal_count,
+                            duration_seconds = excluded.duration_seconds,
+                            metadata = NULL,
+                            lock_data = excluded.lock_data
+                        WHERE {TableName}.expires_at <= @now
                     ";
 
                     command.Parameters.AddWithValue("@key", @lock.Key);
@@ -130,9 +141,12 @@ public sealed class SqliteLockRepository : ILockRepository, IAsyncDisposable
                     command.Parameters.AddWithValue("@expires", @lock.ExpiresAt.ToString(DateTimeFormat));
                     command.Parameters.AddWithValue("@duration", (int)@lock.Duration.TotalSeconds);
                     command.Parameters.AddWithValue("@data", JsonSerializer.Serialize(@lock));
+                    command.Parameters.AddWithValue("@now", DateTime.UtcNow.ToString(DateTimeFormat));
 
                     var result = await command.ExecuteNonQueryAsync(cancellationToken);
-                    @lock.Status = Enums.LockStatus.Acquired;
+                    if (result > 0)
+                        @lock.Status = Enums.LockStatus.Acquired;
+
                     return result > 0;
                 }
             }

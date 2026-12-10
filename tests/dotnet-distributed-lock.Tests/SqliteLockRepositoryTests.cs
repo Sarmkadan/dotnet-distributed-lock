@@ -98,4 +98,40 @@ public class SqliteLockRepositoryTests : IDisposable
 
         Assert.NotEmpty(locks);
     }
+
+    [Fact]
+    public async Task AcquireAsync_ReacquiresExpiredLock_ForDifferentOwner()
+    {
+        var repo = new SqliteLockRepository(_connectionString, _loggerMock.Object);
+        var expired = new Lock("key1", "owner1", TimeSpan.FromSeconds(30));
+        expired.ExpiresAt = DateTime.UtcNow.AddSeconds(-5);
+        Assert.True(await repo.AcquireAsync(expired));
+
+        var replacement = new Lock("key1", "owner2", TimeSpan.FromSeconds(30));
+        var result = await repo.AcquireAsync(replacement);
+
+        Assert.True(result);
+        Assert.Equal(SarmKadan.DistributedLock.Enums.LockStatus.Acquired, replacement.Status);
+        var retrieved = await repo.GetByKeyAsync("key1");
+        Assert.NotNull(retrieved);
+        Assert.Equal("owner2", retrieved!.OwnerId);
+    }
+
+    [Fact]
+    public async Task AcquireAsync_DoesNotReplaceUnexpiredLock_ForDifferentOwner()
+    {
+        var repo = new SqliteLockRepository(_connectionString, _loggerMock.Object);
+        var active = new Lock("key1", "owner1", TimeSpan.FromSeconds(30));
+        Assert.True(await repo.AcquireAsync(active));
+
+        var contender = new Lock("key1", "owner2", TimeSpan.FromSeconds(30));
+        var statusBefore = contender.Status;
+        var result = await repo.AcquireAsync(contender);
+
+        Assert.False(result);
+        Assert.Equal(statusBefore, contender.Status);
+        var retrieved = await repo.GetByKeyAsync("key1");
+        Assert.NotNull(retrieved);
+        Assert.Equal("owner1", retrieved!.OwnerId);
+    }
 }
