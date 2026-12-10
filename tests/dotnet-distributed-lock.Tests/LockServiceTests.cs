@@ -361,6 +361,213 @@ public class LockServiceTests
 		metrics.Should().NotBeNull();
 		metrics.SuccessfulAcquisitions.Should().BeGreaterThan(0);
 	}
+
+	// -------------------------------------------------------------------------
+	// Cancellation propagation
+	// -------------------------------------------------------------------------
+
+	/// <summary>
+	/// Tests that <see cref="LockService.TryAcquireAsync"/> rethrows <see cref="OperationCanceledException"/> when the token is cancelled.
+	/// </summary>
+	[Fact]
+	public async Task TryAcquireAsync_WhenTokenCancelledAndRepositoryThrowsCancellation_PropagatesCancellation()
+	{
+		// Arrange
+		using var cts = new CancellationTokenSource();
+		cts.Cancel();
+		_repositoryMock
+			.Setup(r => r.AcquireAsync(It.IsAny<Lock>(), It.IsAny<CancellationToken>()))
+			.ThrowsAsync(new OperationCanceledException(cts.Token));
+
+		// Act
+		var act = () => _service.TryAcquireAsync("resource:cancel", "owner-1", null, cts.Token);
+
+		// Assert
+		await act.Should().ThrowAsync<OperationCanceledException>();
+	}
+
+	/// <summary>
+	/// Tests that <see cref="LockService.TryAcquireAsync"/> still reports a stray <see cref="OperationCanceledException"/> as a failed result when the token was not cancelled.
+	/// </summary>
+	[Fact]
+	public async Task TryAcquireAsync_WhenRepositoryThrowsCancellationWithoutCancelledToken_ReturnsFalse()
+	{
+		// Arrange
+		_repositoryMock
+			.Setup(r => r.AcquireAsync(It.IsAny<Lock>(), It.IsAny<CancellationToken>()))
+			.ThrowsAsync(new OperationCanceledException("inner timeout"));
+
+		// Act
+		var (success, @lock, errorMessage) = await _service.TryAcquireAsync("resource:stray", "owner-1");
+
+		// Assert
+		success.Should().BeFalse();
+		@lock.Should().BeNull();
+		errorMessage.Should().Be("inner timeout");
+	}
+
+	/// <summary>
+	/// Tests that <see cref="LockService.AcquireAsync"/> throws <see cref="OperationCanceledException"/> without calling the repository when the token is already cancelled.
+	/// </summary>
+	[Fact]
+	public async Task AcquireAsync_WhenTokenAlreadyCancelled_ThrowsOperationCanceledExceptionWithoutCallingRepository()
+	{
+		// Arrange
+		using var cts = new CancellationTokenSource();
+		cts.Cancel();
+
+		// Act
+		var act = () => _service.AcquireAsync("resource:precancelled", "owner-1", null, cts.Token);
+
+		// Assert
+		await act.Should().ThrowAsync<OperationCanceledException>();
+		_repositoryMock.Verify(
+			r => r.AcquireAsync(It.IsAny<Lock>(), It.IsAny<CancellationToken>()),
+			Times.Never);
+	}
+
+	/// <summary>
+	/// Tests that <see cref="LockService.AcquireAsync"/> surfaces cancellation as <see cref="OperationCanceledException"/> rather than <see cref="LockAcquisitionException"/> when the repository throws during the last attempt.
+	/// </summary>
+	[Fact]
+	public async Task AcquireAsync_WhenCancelledDuringLastAttempt_ThrowsOperationCanceledExceptionNotLockAcquisitionException()
+	{
+		// Arrange
+		using var cts = new CancellationTokenSource();
+		_repositoryMock
+			.Setup(r => r.AcquireAsync(It.IsAny<Lock>(), It.IsAny<CancellationToken>()))
+			.Callback(() => cts.Cancel())
+			.ThrowsAsync(new OperationCanceledException(cts.Token));
+		var retryPolicy = new Mock<ILockRetryPolicy>();
+		retryPolicy.SetupGet(p => p.MaxRetries).Returns(1);
+		var service = new LockService(_repositoryMock.Object, NullLogger<LockService>.Instance, retryPolicy.Object);
+
+		// Act
+		var act = () => service.AcquireAsync("resource:mid-attempt", "owner-1", null, cts.Token);
+
+		// Assert
+		await act.Should().ThrowAsync<OperationCanceledException>();
+	}
+
+	/// <summary>
+	/// Tests that <see cref="LockService.RenewAsync"/> rethrows <see cref="OperationCanceledException"/> when the token is cancelled.
+	/// </summary>
+	[Fact]
+	public async Task RenewAsync_WhenTokenCancelledAndRepositoryThrowsCancellation_PropagatesCancellation()
+	{
+		// Arrange
+		using var cts = new CancellationTokenSource();
+		cts.Cancel();
+		_repositoryMock
+			.Setup(r => r.RenewAsync(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<TimeSpan>(), It.IsAny<CancellationToken>()))
+			.ThrowsAsync(new OperationCanceledException(cts.Token));
+
+		// Act
+		var act = () => _service.RenewAsync("resource:cancel", "owner-1", null, cts.Token);
+
+		// Assert
+		await act.Should().ThrowAsync<OperationCanceledException>();
+	}
+
+	/// <summary>
+	/// Tests that <see cref="LockService.TryExtendAsync"/> rethrows <see cref="OperationCanceledException"/> when the token is cancelled.
+	/// </summary>
+	[Fact]
+	public async Task TryExtendAsync_WhenTokenCancelledAndRepositoryThrowsCancellation_PropagatesCancellation()
+	{
+		// Arrange
+		using var cts = new CancellationTokenSource();
+		cts.Cancel();
+		_repositoryMock
+			.Setup(r => r.RenewAsync(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<TimeSpan>(), It.IsAny<CancellationToken>()))
+			.ThrowsAsync(new OperationCanceledException(cts.Token));
+
+		// Act
+		var act = () => _service.TryExtendAsync("resource:cancel", "owner-1", TimeSpan.FromSeconds(5), cts.Token);
+
+		// Assert
+		await act.Should().ThrowAsync<OperationCanceledException>();
+	}
+
+	/// <summary>
+	/// Tests that <see cref="LockService.ReleaseAsync"/> rethrows <see cref="OperationCanceledException"/> when the token is cancelled.
+	/// </summary>
+	[Fact]
+	public async Task ReleaseAsync_WhenTokenCancelledAndRepositoryThrowsCancellation_PropagatesCancellation()
+	{
+		// Arrange
+		using var cts = new CancellationTokenSource();
+		cts.Cancel();
+		_repositoryMock
+			.Setup(r => r.GetByKeyAsync(It.IsAny<string>(), It.IsAny<CancellationToken>()))
+			.ThrowsAsync(new OperationCanceledException(cts.Token));
+
+		// Act
+		var act = () => _service.ReleaseAsync("resource:cancel", "owner-1", cts.Token);
+
+		// Assert
+		await act.Should().ThrowAsync<OperationCanceledException>();
+	}
+
+	/// <summary>
+	/// Tests that <see cref="LockService.GetLockAsync"/> rethrows <see cref="OperationCanceledException"/> when the token is cancelled.
+	/// </summary>
+	[Fact]
+	public async Task GetLockAsync_WhenTokenCancelledAndRepositoryThrowsCancellation_PropagatesCancellation()
+	{
+		// Arrange
+		using var cts = new CancellationTokenSource();
+		cts.Cancel();
+		_repositoryMock
+			.Setup(r => r.GetByKeyAsync(It.IsAny<string>(), It.IsAny<CancellationToken>()))
+			.ThrowsAsync(new OperationCanceledException(cts.Token));
+
+		// Act
+		var act = () => _service.GetLockAsync("resource:cancel", cts.Token);
+
+		// Assert
+		await act.Should().ThrowAsync<OperationCanceledException>();
+	}
+
+	/// <summary>
+	/// Tests that <see cref="LockService.IsLockedAsync"/> rethrows <see cref="OperationCanceledException"/> when the token is cancelled.
+	/// </summary>
+	[Fact]
+	public async Task IsLockedAsync_WhenTokenCancelledAndRepositoryThrowsCancellation_PropagatesCancellation()
+	{
+		// Arrange
+		using var cts = new CancellationTokenSource();
+		cts.Cancel();
+		_repositoryMock
+			.Setup(r => r.ExistsAsync(It.IsAny<string>(), It.IsAny<CancellationToken>()))
+			.ThrowsAsync(new OperationCanceledException(cts.Token));
+
+		// Act
+		var act = () => _service.IsLockedAsync("resource:cancel", cts.Token);
+
+		// Assert
+		await act.Should().ThrowAsync<OperationCanceledException>();
+	}
+
+	/// <summary>
+	/// Tests that <see cref="LockService.GetAllActiveLockAsync"/> rethrows <see cref="OperationCanceledException"/> when the token is cancelled.
+	/// </summary>
+	[Fact]
+	public async Task GetAllActiveLockAsync_WhenTokenCancelledAndRepositoryThrowsCancellation_PropagatesCancellation()
+	{
+		// Arrange
+		using var cts = new CancellationTokenSource();
+		cts.Cancel();
+		_repositoryMock
+			.Setup(r => r.GetAllActiveLockAsync(It.IsAny<CancellationToken>()))
+			.ThrowsAsync(new OperationCanceledException(cts.Token));
+
+		// Act
+		var act = () => _service.GetAllActiveLockAsync(cts.Token);
+
+		// Assert
+		await act.Should().ThrowAsync<OperationCanceledException>();
+	}
 }
 
 /// <summary>

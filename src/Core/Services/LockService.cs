@@ -85,6 +85,7 @@ public sealed class LockService : ILockService
     /// Repository exceptions are caught and reported through the error message rather than thrown.
     /// </returns>
     /// <exception cref="ArgumentException">Thrown if <paramref name="lockKey"/> or <paramref name="ownerId"/> is null, empty, or whitespace.</exception>
+    /// <exception cref="OperationCanceledException">Thrown if <paramref name="cancellationToken"/> is cancelled during the attempt.</exception>
     public async Task<(bool Success, Lock? Lock, string? ErrorMessage)> TryAcquireAsync(
         string lockKey,
         string ownerId,
@@ -120,6 +121,10 @@ public sealed class LockService : ILockService
             _logger.LogWarning("Failed to acquire lock: {LockKey} by {OwnerId}", lockKey, ownerId);
             return (false, null, "Lock is currently held by another owner");
         }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
         catch (Exception ex)
         {
             _logger.LogError(ex, "Error acquiring lock {LockKey} by {OwnerId}", lockKey, ownerId);
@@ -137,6 +142,7 @@ public sealed class LockService : ILockService
     /// <returns>The acquired lock.</returns>
     /// <exception cref="ArgumentException">Thrown if <paramref name="lockKey"/> or <paramref name="ownerId"/> is null, empty, or whitespace.</exception>
     /// <exception cref="LockAcquisitionException">Thrown if the lock could not be acquired within the retry limit or the acquisition timeout.</exception>
+    /// <exception cref="OperationCanceledException">Thrown if <paramref name="cancellationToken"/> is cancelled. Cancellation is not converted to <see cref="LockAcquisitionException"/>.</exception>
     public async Task<Lock> AcquireAsync(
         string lockKey,
         string ownerId,
@@ -153,6 +159,7 @@ public sealed class LockService : ILockService
 
         for (int attempt = 0; attempt < maxRetries; attempt++)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             if (acquisitionTimeout.TotalSeconds > 0 && (DateTime.UtcNow - startTime) > acquisitionTimeout)
             {
                 _logger.LogError("Lock acquisition timeout for {LockKey} by {OwnerId}", lockKey, ownerId);
@@ -216,6 +223,10 @@ public sealed class LockService : ILockService
 
             return renewed;
         }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
         catch (Exception ex)
         {
             _logger.LogError(ex, "Error renewing lock {LockKey} by {OwnerId}", lockKey, ownerId);
@@ -265,6 +276,10 @@ public sealed class LockService : ILockService
             }
 
             return extended;
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
         }
         catch (Exception ex)
         {
@@ -352,6 +367,10 @@ public sealed class LockService : ILockService
 
             return released;
         }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
         catch (Exception ex)
         {
             _logger.LogError(ex, "Error releasing lock {LockKey} by {OwnerId}", lockKey, ownerId);
@@ -372,6 +391,10 @@ public sealed class LockService : ILockService
         try
         {
             return await _repository.GetByKeyAsync(lockKey, cancellationToken);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
         }
         catch (Exception ex)
         {
@@ -394,6 +417,10 @@ public sealed class LockService : ILockService
         {
             return await _repository.ExistsAsync(lockKey, cancellationToken);
         }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
         catch (Exception ex)
         {
             _logger.LogError(ex, "Error checking lock existence for {LockKey}", lockKey);
@@ -411,6 +438,10 @@ public sealed class LockService : ILockService
         try
         {
             return await _repository.GetAllActiveLockAsync(cancellationToken);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
         }
         catch (Exception ex)
         {
