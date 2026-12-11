@@ -29,6 +29,8 @@ public sealed class LockHandle : IAsyncDisposable
     private readonly TimeSpan _renewalInterval;
     private readonly TimeSpan _lockDuration;
     private readonly Task _renewalLoop;
+    private readonly int _maxAutomaticRenewals;
+    private int _automaticRenewalCount;
     private int _disposed;
 
     /// <summary>
@@ -74,6 +76,32 @@ public sealed class LockHandle : IAsyncDisposable
     /// <param name="lockDuration">The duration of each renewal.</param>
     /// <exception cref="ArgumentNullException">Thrown if any parameter is null.</exception>
     public LockHandle(ILockService lockService, Lock @lock, TimeSpan renewalInterval, TimeSpan lockDuration)
+        : this(
+            lockService,
+            @lock,
+            renewalInterval,
+            lockDuration,
+            enableAutoRenewal: true,
+            maxAutomaticRenewals: int.MaxValue)
+    {
+    }
+
+    /// <summary>
+    /// Initializes a new instance of the <see cref="LockHandle"/> class with optional automatic renewal settings.
+    /// </summary>
+    /// <param name="lockService">The lock service for performing renewals.</param>
+    /// <param name="lock">The acquired lock.</param>
+    /// <param name="renewalInterval">The interval at which to renew the lock.</param>
+    /// <param name="lockDuration">The duration of each renewal.</param>
+    /// <param name="enableAutoRenewal">When false, no background renewal loop is started.</param>
+    /// <param name="maxAutomaticRenewals">The automatic renewals allowed; once reached, <see cref="RenewalFailedToken"/> is cancelled.</param>
+    internal LockHandle(
+        ILockService lockService,
+        Lock @lock,
+        TimeSpan renewalInterval,
+        TimeSpan lockDuration,
+        bool enableAutoRenewal,
+        int maxAutomaticRenewals)
     {
         ArgumentNullException.ThrowIfNull(lockService);
         ArgumentNullException.ThrowIfNull(@lock);
@@ -84,8 +112,9 @@ public sealed class LockHandle : IAsyncDisposable
         _ownerId = @lock.OwnerId;
         _renewalInterval = renewalInterval;
         _lockDuration = lockDuration;
+        _maxAutomaticRenewals = maxAutomaticRenewals;
 
-        _renewalLoop = RunRenewalLoopAsync();
+        _renewalLoop = enableAutoRenewal ? RunRenewalLoopAsync() : Task.CompletedTask;
     }
 
     /// <summary>
@@ -198,12 +227,20 @@ public sealed class LockHandle : IAsyncDisposable
         if (_disposalCts.IsCancellationRequested)
             return false;
 
+        // Automatic renewal limit reached: stop renewing and signal the holder to stop work.
+        if (_automaticRenewalCount >= _maxAutomaticRenewals)
+        {
+            _renewalFailedCts.Cancel();
+            return false;
+        }
+
         try
         {
             var renewed = await _lockService.RenewAsync(_lockKey, _ownerId, _lockDuration);
             if (renewed)
             {
                 Lock.Renew(_lockDuration);
+                _automaticRenewalCount++;
                 return true;
             }
         }

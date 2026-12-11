@@ -13,7 +13,8 @@ public class LockAcquisitionOptions
 {
     /// <summary>
     /// Gets or sets whether automatic lock renewal (heartbeat) should be enabled.
-    /// Defaults to true.
+    /// Defaults to true. When false, no background renewals run, the lock expires at its end time, and
+    /// <see cref="LockHandle.RenewalFailedToken"/> is cancelled only on release or disposal.
     /// </summary>
     public bool EnableAutoRenewal { get; set; } = true;
 
@@ -29,8 +30,10 @@ public class LockAcquisitionOptions
     public double RenewalFraction { get; set; } = 0.33;
 
     /// <summary>
-    /// Gets or sets the maximum number of renewal attempts before giving up.
-    /// Defaults to 3.
+    /// Gets or sets the maximum number of automatic renewals a handle performs. Defaults to 3.
+    /// After the limit is reached, automatic renewal stops and <see cref="LockHandle.RenewalFailedToken"/>
+    /// is cancelled, so the holder can stop work before the lock expires. 0 performs no automatic renewals.
+    /// Manual <see cref="LockHandle.RenewAsync"/> calls are not counted.
     /// </summary>
     public int MaxRenewals { get; set; } = 3;
 

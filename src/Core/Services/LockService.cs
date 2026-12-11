@@ -457,17 +457,45 @@ public sealed class LockService : ILockService
     /// The renewal interval is calculated from the lock duration and renewal fraction.
     /// If that calculation produces a non-positive interval, a one-second interval is used.
     /// </remarks>
-    public async Task<LockHandle> AcquireWithRenewalAsync(
+    public Task<LockHandle> AcquireWithRenewalAsync(
         string lockKey,
         string ownerId,
         LockAcquisitionOptions? options = null,
+        CancellationToken cancellationToken = default)
+    {
+        return AcquireWithRenewalAsync(lockKey, ownerId, options, duration: null, cancellationToken);
+    }
+
+    /// <summary>
+    /// Acquires a lock for the given duration and creates a handle that renews it according to the options.
+    /// </summary>
+    /// <param name="lockKey">The unique identifier for the resource.</param>
+    /// <param name="ownerId">The unique identifier for the lock owner.</param>
+    /// <param name="options">The acquisition options. If null, defaults are used. Validated before acquisition.</param>
+    /// <param name="duration">
+    /// The lock duration, also used for each automatic renewal. If null, <c>LockConstants.DefaultLockTimeout</c> is used.
+    /// </param>
+    /// <param name="cancellationToken">The cancellation token.</param>
+    /// <returns>A handle that provides access to the lock and renewal monitoring.</returns>
+    /// <remarks>
+    /// The renewal interval is calculated from the lock duration and renewal fraction.
+    /// If that calculation produces a non-positive interval, a one-second interval is used.
+    /// When <see cref="LockAcquisitionOptions.EnableAutoRenewal"/> is false, no renewals run.
+    /// </remarks>
+    /// <exception cref="ArgumentException">Thrown if <paramref name="lockKey"/> or <paramref name="ownerId"/> is null, empty, or whitespace, or if the options are invalid.</exception>
+    /// <exception cref="LockAcquisitionException">Thrown if the lock could not be acquired within the retry limit or the acquisition timeout.</exception>
+    public async Task<LockHandle> AcquireWithRenewalAsync(
+        string lockKey,
+        string ownerId,
+        LockAcquisitionOptions? options,
+        TimeSpan? duration = null,
         CancellationToken cancellationToken = default)
     {
         var effectiveOptions = options ?? new LockAcquisitionOptions();
         effectiveOptions.Validate();
 
         // Acquire the lock first
-        var @lock = await AcquireAsync(lockKey, ownerId, null, cancellationToken);
+        var @lock = await AcquireAsync(lockKey, ownerId, duration, cancellationToken);
 
         // Calculate renewal interval based on lock duration
         var renewalTicks = (long)(@lock.Duration.Ticks * effectiveOptions.RenewalFraction);
@@ -475,8 +503,14 @@ public sealed class LockService : ILockService
             ? TimeSpan.FromTicks(renewalTicks)
             : TimeSpan.FromSeconds(1);
 
-        // Create the handle with auto-renewal
-        return new LockHandle(this, @lock, renewalInterval, @lock.Duration);
+        // Create the handle with the configured automatic renewal behaviour
+        return new LockHandle(
+            this,
+            @lock,
+            renewalInterval,
+            @lock.Duration,
+            effectiveOptions.EnableAutoRenewal,
+            effectiveOptions.MaxRenewals);
     }
 
     /// <summary>
