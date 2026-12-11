@@ -7,7 +7,9 @@
 using FluentAssertions;
 using Microsoft.Extensions.Logging.Abstractions;
 using Moq;
+using SarmKadan.DistributedLock.Core.Exceptions;
 using SarmKadan.DistributedLock.Enums;
+using SarmKadan.DistributedLock.Exceptions;
 using SarmKadan.DistributedLock.Models;
 using SarmKadan.DistributedLock.Repository;
 using SarmKadan.DistributedLock.Services;
@@ -141,6 +143,123 @@ public class LockServiceTests
 		errorMessage.Should().Contain("backend unavailable");
 	}
 
+	/// <summary>
+	/// Tests that <see cref="LockService.TryAcquireAsync"/> records a failed acquisition in the metrics when the repository throws.
+	/// </summary>
+	[Fact(Skip = "Bug: TryAcquireAsync's catch-all returns the error without calling _metrics.RecordFailedAcquisition(), so repository exceptions are missing from TotalAcquisitionAttempts and FailedAcquisitions.")]
+	public async Task TryAcquireAsync_WhenRepositoryThrows_RecordsFailedAcquisitionInMetrics()
+	{
+		// Arrange
+		_repositoryMock
+			.Setup(r => r.AcquireAsync(It.IsAny<Lock>(), It.IsAny<CancellationToken>()))
+			.ThrowsAsync(new InvalidOperationException("backend unavailable"));
+
+		// Act
+		var (success, _, _) = await _service.TryAcquireAsync("resource:metrics-failure", "owner-1");
+
+		// Assert
+		success.Should().BeFalse();
+		var metrics = _service.GetMetrics();
+		metrics.TotalAcquisitionAttempts.Should().Be(1);
+		metrics.FailedAcquisitions.Should().Be(1);
+	}
+
+	// -------------------------------------------------------------------------
+	// AcquireAsync
+	// -------------------------------------------------------------------------
+
+	/// <summary>
+	/// Tests that <see cref="LockService.AcquireAsync"/> returns the lock granted on the third attempt, and delays only after the two denied attempts.
+	/// </summary>
+	[Fact]
+	public async Task AcquireAsync_WhenGrantedOnThirdAttempt_ReturnsLockAndDelaysOnlyAfterDeniedAttempts()
+	{
+		// Arrange — two denials followed by a grant
+		_repositoryMock
+			.SetupSequence(r => r.AcquireAsync(It.IsAny<Lock>(), It.IsAny<CancellationToken>()))
+			.ReturnsAsync(false)
+			.ReturnsAsync(false)
+			.ReturnsAsync(true);
+		var retryPolicy = new Mock<ILockRetryPolicy>();
+		retryPolicy.SetupGet(p => p.MaxRetries).Returns(5);
+		retryPolicy.Setup(p => p.GetDelay(It.IsAny<int>())).Returns(TimeSpan.Zero);
+		var service = new LockService(_repositoryMock.Object, NullLogger<LockService>.Instance, retryPolicy.Object);
+
+		// Act
+		var @lock = await service.AcquireAsync("resource:retry", "worker-1");
+
+		// Assert
+		@lock.Key.Should().Be("resource:retry");
+		@lock.OwnerId.Should().Be("worker-1");
+		@lock.Status.Should().Be(LockStatus.Held);
+		_repositoryMock.Verify(
+			r => r.AcquireAsync(It.IsAny<Lock>(), It.IsAny<CancellationToken>()),
+			Times.Exactly(3));
+		retryPolicy.Verify(p => p.GetDelay(0), Times.Once);
+		retryPolicy.Verify(p => p.GetDelay(1), Times.Once);
+		retryPolicy.Verify(p => p.GetDelay(It.IsAny<int>()), Times.Exactly(2));
+	}
+
+	/// <summary>
+	/// Tests that <see cref="LockService.AcquireAsync"/> throws <see cref="LockAcquisitionException"/> carrying the configured retry count after every attempt is denied.
+	/// </summary>
+	[Fact]
+	public async Task AcquireAsync_WhenAllAttemptsDenied_ThrowsLockAcquisitionExceptionWithAttemptCount()
+	{
+		// Arrange
+		_repositoryMock
+			.Setup(r => r.AcquireAsync(It.IsAny<Lock>(), It.IsAny<CancellationToken>()))
+			.ReturnsAsync(false);
+		var retryPolicy = new Mock<ILockRetryPolicy>();
+		retryPolicy.SetupGet(p => p.MaxRetries).Returns(3);
+		retryPolicy.Setup(p => p.GetDelay(It.IsAny<int>())).Returns(TimeSpan.Zero);
+		var service = new LockService(_repositoryMock.Object, NullLogger<LockService>.Instance, retryPolicy.Object);
+
+		// Act
+		var act = () => service.AcquireAsync("resource:busy", "worker-1");
+
+		// Assert
+		var assertion = await act.Should().ThrowAsync<LockAcquisitionException>();
+		assertion.Which.LockKey.Should().Be("resource:busy");
+		assertion.Which.RetryCount.Should().Be(3);
+		_repositoryMock.Verify(
+			r => r.AcquireAsync(It.IsAny<Lock>(), It.IsAny<CancellationToken>()),
+			Times.Exactly(3));
+		retryPolicy.Verify(p => p.GetDelay(It.IsAny<int>()), Times.Exactly(2));
+	}
+
+	/// <summary>
+	/// Tests that <see cref="LockService.AcquireAsync"/> throws <see cref="LockAcquisitionException"/> before the next attempt once the acquisition timeout has elapsed.
+	/// </summary>
+	/// <remarks>
+	/// The acquisition timeout is the fixed <c>LockConstants.DefaultAcquisitionTimeout</c>, so this test waits just past it
+	/// in the retry delay. It takes about five seconds to run.
+	/// </remarks>
+	[Fact]
+	public async Task AcquireAsync_WhenAcquisitionTimeoutElapses_ThrowsLockAcquisitionExceptionBeforeNextAttempt()
+	{
+		// Arrange — the first attempt is denied and the retry delay outlasts the acquisition timeout
+		var timeout = Constants.LockConstants.DefaultAcquisitionTimeout;
+		_repositoryMock
+			.Setup(r => r.AcquireAsync(It.IsAny<Lock>(), It.IsAny<CancellationToken>()))
+			.ReturnsAsync(false);
+		var retryPolicy = new Mock<ILockRetryPolicy>();
+		retryPolicy.SetupGet(p => p.MaxRetries).Returns(3);
+		retryPolicy.Setup(p => p.GetDelay(It.IsAny<int>())).Returns(timeout + TimeSpan.FromMilliseconds(250));
+		var service = new LockService(_repositoryMock.Object, NullLogger<LockService>.Instance, retryPolicy.Object);
+
+		// Act
+		var act = () => service.AcquireAsync("resource:slow", "worker-1");
+
+		// Assert
+		var assertion = await act.Should().ThrowAsync<LockAcquisitionException>();
+		assertion.Which.Timeout.Should().Be(timeout);
+		assertion.Which.RetryCount.Should().Be(1);
+		_repositoryMock.Verify(
+			r => r.AcquireAsync(It.IsAny<Lock>(), It.IsAny<CancellationToken>()),
+			Times.Once);
+	}
+
 	// -------------------------------------------------------------------------
 	// RenewAsync
 	// -------------------------------------------------------------------------
@@ -197,6 +316,63 @@ public class LockServiceTests
 
 		// Assert
 		renewed.Should().BeFalse();
+	}
+
+	// -------------------------------------------------------------------------
+	// RenewLockAsync
+	// -------------------------------------------------------------------------
+
+	/// <summary>
+	/// Tests that <see cref="LockService.RenewLockAsync"/> throws <see cref="LockRenewalFailedException"/> when the fencing token is valid but the lock is no longer found.
+	/// </summary>
+	[Fact]
+	public async Task RenewLockAsync_WhenTokenValidAndLockMissing_ThrowsLockRenewalFailedException()
+	{
+		// Arrange
+		_repositoryMock
+			.Setup(r => r.ValidateFencingTokenAsync("resource:vanished", 7UL, It.IsAny<CancellationToken>()))
+			.ReturnsAsync(true);
+		_repositoryMock
+			.Setup(r => r.GetByKeyAsync("resource:vanished", It.IsAny<CancellationToken>()))
+			.ReturnsAsync((Lock?)null);
+
+		// Act
+		var act = () => _service.RenewLockAsync("resource:vanished", 7UL, TimeSpan.FromSeconds(30));
+
+		// Assert
+		var assertion = await act.Should().ThrowAsync<LockRenewalFailedException>();
+		assertion.Which.LockId.Should().Be("resource:vanished");
+		_repositoryMock.Verify(
+			r => r.RenewAsync(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<TimeSpan>(), It.IsAny<CancellationToken>()),
+			Times.Never);
+	}
+
+	/// <summary>
+	/// Tests that <see cref="LockService.RenewLockAsync"/> throws <see cref="LockRenewalFailedException"/> and records a failed renewal when the repository refuses the renewal.
+	/// </summary>
+	[Fact]
+	public async Task RenewLockAsync_WhenRepositoryRenewalFails_ThrowsLockRenewalFailedExceptionAndRecordsFailure()
+	{
+		// Arrange
+		_repositoryMock
+			.Setup(r => r.ValidateFencingTokenAsync("resource:stalled", 3UL, It.IsAny<CancellationToken>()))
+			.ReturnsAsync(true);
+		_repositoryMock
+			.Setup(r => r.GetByKeyAsync("resource:stalled", It.IsAny<CancellationToken>()))
+			.ReturnsAsync(new Lock("resource:stalled", "owner-1", TimeSpan.FromSeconds(30)) { Status = LockStatus.Held });
+		_repositoryMock
+			.Setup(r => r.RenewAsync("resource:stalled", "owner-1", It.IsAny<TimeSpan>(), It.IsAny<CancellationToken>()))
+			.ReturnsAsync(false);
+
+		// Act
+		var act = () => _service.RenewLockAsync("resource:stalled", 3UL, TimeSpan.FromSeconds(30));
+
+		// Assert
+		var assertion = await act.Should().ThrowAsync<LockRenewalFailedException>();
+		assertion.Which.LockId.Should().Be("resource:stalled");
+		var metrics = _service.GetMetrics();
+		metrics.FailedRenewals.Should().Be(1);
+		metrics.SuccessfulRenewals.Should().Be(0);
 	}
 
 	// -------------------------------------------------------------------------
