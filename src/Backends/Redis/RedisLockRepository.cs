@@ -19,6 +19,8 @@ public sealed class RedisLockRepository : ILockRepository, IAsyncDisposable
 {
     private const string AllKeysWildcard = "*";
     private const string ConnectionStringRequiredMessage = "Connection string cannot be null or empty.";
+    private const int KeyScanPageSize = 250;
+    private const int ValueBatchSize = 250;
 
     private readonly IConnectionMultiplexer _redis;
     private readonly IDatabase _database;
@@ -301,19 +303,12 @@ public sealed class RedisLockRepository : ILockRepository, IAsyncDisposable
     {
         try
         {
-            var server = _redis.GetServer(_redis.GetEndPoints().First());
-            var keys = server.Keys(pattern: $"{_keyPrefix}{AllKeysWildcard}");
             var locks = new List<Lock>();
 
-            foreach (var key in keys)
+            foreach (var (_, @lock) in await GetLockEntriesAsync())
             {
-                var value = await _database.StringGetAsync(key);
-                if (!value.IsNull)
-                {
-                    var @lock = DeserializeLock(value.ToString());
-                    if (@lock is not null && !@lock.IsExpired)
-                        locks.Add(@lock);
-                }
+                if (!@lock.IsExpired)
+                    locks.Add(@lock);
             }
 
             return locks;
@@ -356,21 +351,14 @@ public sealed class RedisLockRepository : ILockRepository, IAsyncDisposable
     {
         try
         {
-            var server = _redis.GetServer(_redis.GetEndPoints().First());
-            var keys = server.Keys(pattern: $"{_keyPrefix}{AllKeysWildcard}");
             int deletedCount = 0;
 
-            foreach (var key in keys)
+            foreach (var (key, @lock) in await GetLockEntriesAsync())
             {
-                var value = await _database.StringGetAsync(key);
-                if (!value.IsNull)
+                if (@lock.IsExpired)
                 {
-                    var @lock = DeserializeLock(value.ToString());
-                    if (@lock is not null && @lock.IsExpired)
-                    {
-                        await _database.KeyDeleteAsync(key);
-                        deletedCount++;
-                    }
+                    await _database.KeyDeleteAsync(key);
+                    deletedCount++;
                 }
             }
 
@@ -389,19 +377,12 @@ public sealed class RedisLockRepository : ILockRepository, IAsyncDisposable
     {
         try
         {
-            var server = _redis.GetServer(_redis.GetEndPoints().First());
-            var keys = server.Keys(pattern: $"{_keyPrefix}{AllKeysWildcard}");
             var expiredLocks = new List<Lock>();
 
-            foreach (var key in keys)
+            foreach (var (_, @lock) in await GetLockEntriesAsync())
             {
-                var value = await _database.StringGetAsync(key);
-                if (!value.IsNull)
-                {
-                    var @lock = DeserializeLock(value.ToString());
-                    if (@lock is not null && @lock.IsExpired)
-                        expiredLocks.Add(@lock);
-                }
+                if (@lock.IsExpired)
+                    expiredLocks.Add(@lock);
             }
 
             return expiredLocks;
@@ -455,8 +436,7 @@ public sealed class RedisLockRepository : ILockRepository, IAsyncDisposable
     {
         try
         {
-            var server = _redis.GetServer(_redis.GetEndPoints().First());
-            var keys = server.Keys(pattern: $"{_keyPrefix}{AllKeysWildcard}");
+            var keys = await GetLockKeysAsync();
             int count = 0;
 
             foreach (var key in keys)
@@ -498,6 +478,57 @@ public sealed class RedisLockRepository : ILockRepository, IAsyncDisposable
     }
 
     private string GetRedisKey(string lockKey) => $"{_keyPrefix}{lockKey}";
+
+    /// <summary>
+    /// Collects every lock key from all connected primary nodes. Replicas are skipped because they mirror
+    /// primaries, and disconnected nodes are skipped because they cannot answer a key scan. In a cluster each
+    /// primary owns a slot range, so the union of the scans covers all keys.
+    /// </summary>
+    private async Task<List<RedisKey>> GetLockKeysAsync()
+    {
+        var pattern = $"{_keyPrefix}{AllKeysWildcard}";
+        var keys = new List<RedisKey>();
+
+        foreach (var server in _redis.GetServers())
+        {
+            if (server.IsReplica || !server.IsConnected)
+                continue;
+
+            await foreach (var key in server.KeysAsync(pattern: pattern, pageSize: KeyScanPageSize))
+                keys.Add(key);
+        }
+
+        return keys;
+    }
+
+    /// <summary>
+    /// Reads the lock stored under each key from all primaries, fetching values in batches of
+    /// <see cref="ValueBatchSize"/>. Keys that disappear before their value is read, and values that
+    /// cannot be deserialized, are omitted. Expired locks are included; callers filter them.
+    /// </summary>
+    private async Task<List<(RedisKey Key, Lock Lock)>> GetLockEntriesAsync()
+    {
+        var keys = await GetLockKeysAsync();
+        var entries = new List<(RedisKey Key, Lock Lock)>(keys.Count);
+
+        for (var offset = 0; offset < keys.Count; offset += ValueBatchSize)
+        {
+            var batch = keys.GetRange(offset, Math.Min(ValueBatchSize, keys.Count - offset)).ToArray();
+            var values = await _database.StringGetAsync(batch);
+
+            for (var i = 0; i < batch.Length; i++)
+            {
+                if (values[i].IsNull)
+                    continue;
+
+                var @lock = DeserializeLock(values[i].ToString());
+                if (@lock is not null)
+                    entries.Add((batch[i], @lock));
+            }
+        }
+
+        return entries;
+    }
 
     private string SerializeLock(Lock @lock)
     {

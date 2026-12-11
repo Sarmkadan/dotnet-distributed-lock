@@ -227,6 +227,84 @@ public class RedisLockRepositoryTests
         database.Verify(d => d.StringSetAsync(It.IsAny<RedisKey>(), It.IsAny<RedisValue>(), It.IsAny<TimeSpan?>(), It.IsAny<When>()), Times.Never);
     }
 
+    [Fact]
+    public async Task GetAllActiveLockAsync_WithTwoPrimariesAndReplica_ReturnsLocksFromBothPrimariesAndSkipsReplica()
+    {
+        var store = new Dictionary<RedisKey, RedisValue>
+        {
+            ["primary-a-key"] = Serialize(new Lock("a", "owner-a", TimeSpan.FromMinutes(1))),
+            ["primary-b-key"] = Serialize(new Lock("b", "owner-b", TimeSpan.FromMinutes(1))),
+            ["replica-key"] = Serialize(new Lock("c", "owner-c", TimeSpan.FromMinutes(1))),
+        };
+        var primaryA = CreateServer(isReplica: false, isConnected: true, "primary-a-key");
+        var replica = CreateServer(isReplica: true, isConnected: true, "replica-key");
+        var primaryB = CreateServer(isReplica: false, isConnected: true, "primary-b-key");
+        var database = CreateBatchingDatabase(store);
+        var repository = CreateRepositoryOver(database, primaryA.Object, replica.Object, primaryB.Object);
+
+        var locks = (await repository.GetAllActiveLockAsync()).ToList();
+
+        locks.Select(l => l.Key).Should().BeEquivalentTo(new[] { "a", "b" });
+        replica.Verify(s => s.KeysAsync(It.IsAny<int>(), It.IsAny<RedisValue>(), It.IsAny<int>(), It.IsAny<long>(), It.IsAny<int>(), It.IsAny<CommandFlags>()), Times.Never);
+        database.Verify(d => d.StringGetAsync(It.Is<RedisKey[]>(k => k.Contains((RedisKey)"replica-key")), It.IsAny<CommandFlags>()), Times.Never);
+        database.Verify(d => d.StringGetAsync(It.IsAny<RedisKey>(), It.IsAny<CommandFlags>()), Times.Never);
+    }
+
+    [Fact]
+    public async Task GetExpiredLocksAsync_WithTwoPrimariesAndDisconnectedNode_ReturnsExpiredLocksFromConnectedPrimariesOnly()
+    {
+        var store = new Dictionary<RedisKey, RedisValue>
+        {
+            ["primary-a-key"] = Serialize(new Lock("a", "owner-a", TimeSpan.FromMinutes(1)) { ExpiresAt = DateTime.UtcNow.AddMinutes(-1) }),
+            ["primary-b-key"] = Serialize(new Lock("b", "owner-b", TimeSpan.FromMinutes(1)) { ExpiresAt = DateTime.UtcNow.AddMinutes(-1) }),
+            ["down-key"] = Serialize(new Lock("c", "owner-c", TimeSpan.FromMinutes(1)) { ExpiresAt = DateTime.UtcNow.AddMinutes(-1) }),
+        };
+        var primaryA = CreateServer(isReplica: false, isConnected: true, "primary-a-key");
+        var primaryB = CreateServer(isReplica: false, isConnected: true, "primary-b-key");
+        var down = CreateServer(isReplica: false, isConnected: false, "down-key");
+        var database = CreateBatchingDatabase(store);
+        var repository = CreateRepositoryOver(database, primaryA.Object, primaryB.Object, down.Object);
+
+        var expired = (await repository.GetExpiredLocksAsync()).ToList();
+
+        expired.Select(l => l.Key).Should().BeEquivalentTo(new[] { "a", "b" });
+        down.Verify(s => s.KeysAsync(It.IsAny<int>(), It.IsAny<RedisValue>(), It.IsAny<int>(), It.IsAny<long>(), It.IsAny<int>(), It.IsAny<CommandFlags>()), Times.Never);
+    }
+
+    private static RedisLockRepository CreateRepositoryOver(Mock<IDatabase> database, params IServer[] servers)
+    {
+        var multiplexer = new Mock<IConnectionMultiplexer>();
+        multiplexer.Setup(m => m.GetDatabase(It.IsAny<int>(), It.IsAny<object>())).Returns(database.Object);
+        multiplexer.Setup(m => m.GetServers()).Returns(servers);
+        return new RedisLockRepository(multiplexer.Object, NullLogger<RedisLockRepository>.Instance);
+    }
+
+    private static Mock<IServer> CreateServer(bool isReplica, bool isConnected, params RedisKey[] keys)
+    {
+        var server = new Mock<IServer>();
+        server.SetupGet(s => s.IsReplica).Returns(isReplica);
+        server.SetupGet(s => s.IsConnected).Returns(isConnected);
+        server.Setup(s => s.KeysAsync(It.IsAny<int>(), It.IsAny<RedisValue>(), It.IsAny<int>(), It.IsAny<long>(), It.IsAny<int>(), It.IsAny<CommandFlags>()))
+            .Returns(() => AsyncKeys(keys));
+        return server;
+    }
+
+    private static Mock<IDatabase> CreateBatchingDatabase(Dictionary<RedisKey, RedisValue> store)
+    {
+        var database = new Mock<IDatabase>();
+        database.Setup(d => d.StringGetAsync(It.IsAny<RedisKey[]>(), It.IsAny<CommandFlags>()))
+            .ReturnsAsync((RedisKey[] keys, CommandFlags _) =>
+                keys.Select(k => store.TryGetValue(k, out var value) ? value : RedisValue.Null).ToArray());
+        return database;
+    }
+
+    private static async IAsyncEnumerable<RedisKey> AsyncKeys(RedisKey[] keys)
+    {
+        await Task.Yield();
+        foreach (var key in keys)
+            yield return key;
+    }
+
     private static RedisLockRepository CreateRepositoryOver(Mock<IDatabase> database)
     {
         var multiplexer = new Mock<IConnectionMultiplexer>();
